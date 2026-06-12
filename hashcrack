@@ -151,20 +151,24 @@ def pattern_match_hash(h):
 
 
 def identify_hash(h):
+    # Built-in patterns first: they cover the common CTF/AD formats and flag the
+    # MD5/NTLM/LM ambiguity for bare 32-char hex (which hashid hides by just
+    # returning MD5). hashid is only a fallback for formats we don't know.
+    mode, name = pattern_match_hash(h)
+    if mode is not None:
+        return mode, name
     hid = shutil.which("hashid")
     if hid:
         try:
             r = subprocess.run([hid, "-m", h], capture_output=True, text=True, timeout=10)
             if r.returncode == 0 and r.stdout:
                 for line in r.stdout.split('\n'):
-                    if '[Hashcat Mode:' in line:
-                        m = re.search(r'\[Hashcat Mode: (\d+)\]', line)
-                        if m:
-                            name = line.split('[')[0].strip().lstrip('[+] ')
-                            return int(m.group(1)), name
+                    m = re.search(r'^\[\+\]\s*(.*?)\s*\[Hashcat Mode:\s*(\d+)\]', line.strip())
+                    if m:
+                        return int(m.group(2)), m.group(1)
         except (subprocess.TimeoutExpired, FileNotFoundError):
             pass
-    return pattern_match_hash(h)
+    return None, None
 
 
 def disambiguate_32():
