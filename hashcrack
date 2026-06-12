@@ -5,6 +5,7 @@ hashcrack - standalone local hash cracker (hashcat / john fallback)
 Commands:
     hashcrack <hash|file>            # crack (auto-detect type, clean output)
     hashcrack id <hash|file>         # identify hash type only
+    hashcrack rules [get <name>]     # list / download rule lists
     hashcrack update [--force]       # install/upgrade hashcat to latest
 
 Crack options:
@@ -55,6 +56,29 @@ JOHN_FORMATS = {
 # Signatures hashcat 7.1.2 supports that the length heuristics would miss.
 HASHCAT_SIGS = {
     "$sntp-ms$": (31300, "MS SNTP (timeroast)"),
+}
+
+# Named rule lists for -r/--rules: (download url, description). Resolved on
+# demand into <prefix>/opt/rules/. Bundled hashcat rules (best66, dive, ...)
+# are also usable by name with no download.
+_U28 = "https://raw.githubusercontent.com/Unic0rn28/hashcat-rules/main/unicorn%20rules"
+_CLEM = "https://raw.githubusercontent.com/clem9669/hashcat-rule/master"
+KNOWN_RULES = {
+    "ortts":        ("https://raw.githubusercontent.com/stealthsploit/OneRuleToRuleThemStill/main/OneRuleToRuleThemStill.rule",
+                     "OneRuleToRuleThemStill ~52k - best all-rounder (default pick)"),
+    "clem-small":   (f"{_CLEM}/clem9669_small.rule",  "clem9669 small (386) - slow hashes (bcrypt)"),
+    "clem-medium":  (f"{_CLEM}/clem9669_medium.rule", "clem9669 medium (~180k)"),
+    "clem-large":   (f"{_CLEM}/clem9669_large.rule",  "clem9669 large (~4M) - fast hashes only"),
+    "unicorn":      (f"{_U28}/TheOneTrueUnicorn.rule", "Unic0rn28 TheOneTrueUnicorn (52k)"),
+    "unicorn-smol": (f"{_U28}/UnicornSmol.rule",       "Unic0rn28 Smol (100)"),
+    "unicorn-lorge":(f"{_U28}/UnicornLorge.rule",      "Unic0rn28 Lorge (400k)"),
+    "superunicorn": (f"{_U28}/SuperUnicorn.rule",      "Unic0rn28 SuperUnicorn (1.08M) - max coverage"),
+    "nsa-dive":     ("https://raw.githubusercontent.com/NSAKEY/nsa-rules/master/_NSAKEY.v2.dive.rule",
+                     "NSAKEY dive (~123k)"),
+}
+RULE_ALIASES = {
+    "onerule": "ortts", "oneruletorulethemall": "ortts", "oneruletorulethemstill": "ortts",
+    "clem9669": "clem-medium", "clem": "clem-medium",
 }
 
 
@@ -253,14 +277,17 @@ def cmd_crack(argv):
         description="Standalone local hash cracker (hashcat / john).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="subcommands:\n  hashcrack update            # install/upgrade hashcat to latest\n"
-               "  hashcrack id <hash|file>    # identify hash type only\n\n"
+               "  hashcrack id <hash|file>    # identify hash type only\n"
+               "  hashcrack rules             # list / download rule lists\n\n"
                "examples:\n  hashcrack 5f4dcc3b5aa765d61d8327deb882cf99\n"
-               "  hashcrack hashes.txt -w ~/wordlists/rockyou.txt\n"
+               "  hashcrack hashes.txt -w ~/wordlists/rockyou.txt -r ortts\n"
                "  hashcrack ntlm.txt -m 1000 -- -O")
     ap.add_argument("target", help="a hash string OR a path to a file of hashes")
     ap.add_argument("-m", "--mode", help="force hashcat mode (skip auto-detect)")
     ap.add_argument("-w", "--wordlist", default=DEFAULT_WORDLIST, help=f"wordlist (default: {DEFAULT_WORDLIST})")
-    ap.add_argument("-r", "--rules", help="rules file (hashcat -r / john --rules)")
+    ap.add_argument("-r", "--rules", metavar="NAME|PATH",
+                    help="rule list: a path, a bundled hashcat rule, or a known name "
+                         "(ortts, unicorn, clem-small...). See 'hashcrack rules'.")
     ap.add_argument("-a", "--attack", default="0", help="hashcat attack mode (default 0 = straight)")
     ap.add_argument("-j", "--john", nargs="?", const="auto", metavar="FORMAT",
                     help="force John the Ripper (optional --format, else auto)")
@@ -379,7 +406,10 @@ def cmd_crack(argv):
             if not args.no_force:
                 run_cmd.append("--force")
             if args.rules:
-                run_cmd += ["-r", args.rules]
+                rpath = resolve_rules(args.rules)
+                if not rpath:
+                    return 1
+                run_cmd += ["-r", rpath]
             run_cmd += extra
             label = f"cracking with hashcat (-m {mode})"
             if args.verbose:
@@ -502,6 +532,82 @@ def download(url, dest):
         return False
 
 
+# ---------- rules ----------
+
+def rules_dir():
+    return os.path.join(detect_prefix(), "opt", "rules")
+
+
+def _hashcat_rule_dirs():
+    dirs = [rules_dir()]
+    for base in ("/opt/my-resources", os.path.expanduser("~/.exegol/my-resources"),
+                 os.path.expanduser("~/.local"), detect_prefix()):
+        dirs.append(os.path.join(base, "opt", "hashcat-current", "rules"))
+    return dirs
+
+
+def resolve_rules(spec):
+    """Resolve -r value: a path, a bundled hashcat rule name, or a known
+    downloadable rule (fetched into <prefix>/opt/rules/). Returns a path or None."""
+    if not spec:
+        return None
+    if os.path.isfile(spec):
+        return spec
+    name = spec[:-5] if spec.endswith(".rule") else spec
+    for d in _hashcat_rule_dirs():
+        for fn in (f"{name}.rule", name):
+            p = os.path.join(d, fn)
+            if os.path.isfile(p):
+                return p
+    key = RULE_ALIASES.get(name.lower(), name.lower())
+    if key in KNOWN_RULES:
+        url = KNOWN_RULES[key][0]
+        rdir = rules_dir()
+        os.makedirs(rdir, exist_ok=True)
+        dest = os.path.join(rdir, f"{key}.rule")
+        info(f"fetching rule '{key}'...")
+        if download(url, dest):
+            good(f"rule installed: {dest}")
+            return dest
+        err("rule download failed")
+        return None
+    warn(f"rule '{spec}' not found (not a path, bundled rule, or known name)")
+    info("known names: " + ", ".join(sorted(KNOWN_RULES)) + "  (or: hashcrack rules)")
+    return None
+
+
+def cmd_rules(argv):
+    if argv and argv[0] == "get":
+        if len(argv) < 2:
+            err("usage: hashcrack rules get <name> [name...]")
+            return 2
+        rc = 0
+        for n in argv[1:]:
+            if not resolve_rules(n):
+                rc = 1
+        return rc
+    # list
+    print(c("36", "known downloadable rules") + " (use with -r <name>):")
+    for k in sorted(KNOWN_RULES):
+        url, desc = KNOWN_RULES[k]
+        installed = os.path.isfile(os.path.join(rules_dir(), f"{k}.rule"))
+        tag = c("32", " [installed]") if installed else ""
+        print(f"   {c('33', k.ljust(14))} {desc}{tag}")
+    print()
+    print(c("36", "bundled hashcat rules") + " (usable by name, no download):")
+    seen = set()
+    for d in _hashcat_rule_dirs()[1:]:
+        if os.path.isdir(d):
+            for fn in sorted(os.listdir(d)):
+                if fn.endswith(".rule") and fn not in seen:
+                    seen.add(fn)
+            break
+    print("   " + ", ".join(sorted(s[:-5] for s in seen)) if seen else "   (hashcat not installed)")
+    print()
+    print("examples:  hashcrack hashes -r ortts        hashcrack rules get ortts unicorn")
+    return 0
+
+
 def link_hashcat(bind, optd, version):
     # Relative symlink + a wrapper that probes known mount points, so the same
     # files work whether installed on the host or seen inside Exegol.
@@ -610,6 +716,8 @@ def main():
         return cmd_update(argv[1:])
     if argv and argv[0] in ("id", "identify"):
         return cmd_id(argv[1:])
+    if argv and argv[0] == "rules":
+        return cmd_rules(argv[1:])
     if not argv or argv[0] in ("-h", "--help"):
         return cmd_crack(argv)  # argparse prints full help (incl. subcommands)
     return cmd_crack(argv)
