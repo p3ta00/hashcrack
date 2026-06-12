@@ -19,12 +19,30 @@ hashcat. Use `--prefix DIR` to choose where, `--local` for `~/.local`, or
 ```bash
 hashcrack <hash|file>          # crack (auto-detect type)
 hashcrack id <hash|file>       # identify hash type only
+hashcrack rules                # list / download rule lists
 hashcrack update               # install/upgrade hashcat to latest
 ```
 
 Common options: `-m <mode>` force hashcat mode, `-w <wordlist>`, `-r <rules>`,
 `-j` force John, `--show` show cracked only, `-v` raw engine output, and
 `-- <args>` to pass extra arguments straight to hashcat/john.
+
+### Rules
+
+`-r` accepts a path, a bundled hashcat rule name (e.g. `best66`, `dive`), or a
+known rule list that's downloaded on first use:
+
+```bash
+hashcrack hashes -r ortts          # OneRuleToRuleThemStill (best all-rounder)
+hashcrack hashes -r unicorn        # Unic0rn28 TheOneTrueUnicorn
+hashcrack bcrypt.txt -r clem-small # tiny ruleset for slow hashes
+hashcrack rules                    # list all available rules
+hashcrack rules get ortts unicorn  # pre-download
+```
+
+Known names: `ortts`, `unicorn`, `unicorn-smol`, `unicorn-lorge`, `superunicorn`,
+`clem-small`, `clem-medium`, `clem-large`, `nsa-dive`. Rules multiply keyspace,
+so use large lists only on fast hashes (NTLM/MD5) and small ones on slow hashes.
 
 Example:
 
