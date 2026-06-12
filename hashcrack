@@ -1,0 +1,615 @@
+#!/usr/bin/env python3
+"""
+hashcrack - standalone local hash cracker (hashcat / john fallback)
+
+Commands:
+    hashcrack <hash|file>            # crack (auto-detect type, clean output)
+    hashcrack id <hash|file>         # identify hash type only
+    hashcrack update [--force]       # install/upgrade hashcat to latest
+
+Crack options:
+    hashcrack <target> -m 1000       # force hashcat mode (skip detection)
+    hashcrack <target> -w wl.txt     # custom wordlist
+    hashcrack <target> -j            # force John the Ripper (auto format)
+    hashcrack <target> --show        # only show already-cracked hashes
+    hashcrack <target> -v            # verbose: show raw hashcat/john output
+    hashcrack <target> -- -O         # pass extra args straight to the engine
+
+Auto-detects the hash type, auto-routes John-only formats to john, and prints
+a clean summary of cracked credentials. Runs locally on whatever box it's on.
+"""
+
+import argparse
+import itertools
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+# 'hashcat-current' is a symlink maintained by hashcat-update -> latest version.
+HASHCAT_CANDIDATES = [
+    os.environ.get("HASHCAT_BIN", ""),
+    "/opt/my-resources/opt/hashcat-current/hashcat.bin",
+    os.path.expanduser("~/.exegol/my-resources/opt/hashcat-current/hashcat.bin"),
+    os.path.expanduser("~/.local/opt/hashcat-current/hashcat.bin"),
+]
+JOHN_CANDIDATES = [
+    os.environ.get("JOHN_BIN", ""),
+    "/opt/tools/john/run/john",
+    "/usr/sbin/john",
+]
+DEFAULT_WORDLIST = "/usr/share/wordlists/rockyou.txt"
+
+# Signatures hashcat can't load -> crack with John the Ripper instead.
+# Values are candidate --format names (first one the build supports wins).
+JOHN_FORMATS = {
+    "$racf$": ["racf"],
+    "$krb5pa$": ["krb5pa-md5", "krb5pa-sha1"],
+    "$lotus5$": ["lotus5"],
+    "$nk$": ["nk"],
+}
+# Signatures hashcat 7.1.2 supports that the length heuristics would miss.
+HASHCAT_SIGS = {
+    "$sntp-ms$": (31300, "MS SNTP (timeroast)"),
+}
+
+
+def c(code, s):
+    return f"\033[{code}m{s}\033[0m" if sys.stdout.isatty() else s
+
+
+def info(m):  print(c("36", "[*]"), m)
+def good(m):  print(c("32", "[+]"), m)
+def warn(m):  print(c("33", "[!]"), m)
+def err(m):   print(c("31", "[-]"), m, file=sys.stderr)
+
+
+# ---------- binary / format resolution ----------
+
+def resolve_hashcat():
+    for cand in HASHCAT_CANDIDATES:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which("hashcat")
+
+
+def resolve_john():
+    p = shutil.which("john")
+    if p:
+        return p
+    for cand in JOHN_CANDIDATES:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def detect_john_format(h):
+    for sig, cands in JOHN_FORMATS.items():
+        if sig in h:
+            return list(cands)
+    return None
+
+
+def pick_john_format(john, candidates):
+    if not candidates:
+        return None
+    try:
+        out = subprocess.run([john, "--list=formats"], capture_output=True,
+                             text=True, timeout=20).stdout
+        avail = {f.strip().lower() for f in out.replace("\n", ",").split(",") if f.strip()}
+    except Exception:
+        avail = set()
+    for c_ in candidates:
+        if c_.lower() in avail:
+            return c_
+    warn(f"none of {candidates} are in this john build; letting john auto-detect")
+    return None
+
+
+# ---------- hash identification ----------
+
+def pattern_match_hash(h):
+    for sig, (mode, name) in HASHCAT_SIGS.items():
+        if sig in h:
+            return mode, name
+    if '::' in h and h.count(':') >= 5:
+        parts = h.split(':')
+        if len(parts) >= 6 and len(parts[3]) == 16 and len(parts[4]) == 32:
+            return 5600, "NetNTLMv2"
+        if len(parts) >= 6 and len(parts[5]) == 48:
+            return 5500, "NetNTLMv1"
+        return 5600, "NetNTLMv2"
+    if '$krb5tgs$' in h:   return 13100, "Kerberos 5 TGS-REP etype 23"
+    if '$krb5asrep$' in h: return 18200, "Kerberos 5 AS-REP etype 23"
+    if h.startswith('$2'):     return 3200, "bcrypt"
+    if h.startswith('$6$'):    return 1800, "sha512crypt"
+    if h.startswith('$5$'):    return 7400, "sha256crypt"
+    if h.startswith('$1$'):    return 500, "md5crypt"
+    if h.startswith('$apr1$'): return 1600, "Apache apr1"
+    if h.startswith('$DCC2$'): return 2100, "Domain Cached Credentials 2"
+    if ':' in h and h.count(':') == 3:
+        parts = h.split(':')
+        if len(parts[3]) == 32 and re.match(r'^[a-fA-F0-9]+$', parts[3]):
+            return 1000, "NTLM (secretsdump format)"
+    clean = h
+    if ':' in h and not h.startswith('$'):
+        parts = h.split(':')
+        if len(parts) == 2 and len(parts[1]) == 32:
+            clean = parts[1]
+    n = len(clean)
+    if re.match(r'^[a-fA-F0-9]+$', clean):
+        if n == 32:  return -32, "MD5/NTLM (ambiguous)"
+        if n == 40:  return 100, "SHA1"
+        if n == 64:  return 1400, "SHA256"
+        if n == 128: return 1700, "SHA512"
+        if n == 16:  return 3000, "LM"
+    return None, None
+
+
+def identify_hash(h):
+    hid = shutil.which("hashid")
+    if hid:
+        try:
+            r = subprocess.run([hid, "-m", h], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and r.stdout:
+                for line in r.stdout.split('\n'):
+                    if '[Hashcat Mode:' in line:
+                        m = re.search(r'\[Hashcat Mode: (\d+)\]', line)
+                        if m:
+                            name = line.split('[')[0].strip().lstrip('[+] ')
+                            return int(m.group(1)), name
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            pass
+    return pattern_match_hash(h)
+
+
+def disambiguate_32():
+    print("\n[?] 32-char hex hash - ambiguous:")
+    print("    1) MD5  (mode 0)    - common for web/CTF")
+    print("    2) NTLM (mode 1000) - Windows password hashes")
+    print("    3) enter manually")
+    choice = input("[?] Choice [1]: ").strip()
+    if choice == '2':
+        return "1000"
+    if choice == '3':
+        return input("[?] hashcat mode: ").strip() or None
+    return "0"
+
+
+# ---------- run helpers (clean output) ----------
+
+def run_quiet(cmd, label, logfh):
+    """Run cmd with output to logfh while showing a spinner. Returns rc."""
+    proc = subprocess.Popen(cmd, stdout=logfh, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL)
+    tty = sys.stdout.isatty()
+    frames = itertools.cycle("|/-\\")
+    start = time.time()
+    try:
+        while proc.poll() is None:
+            if tty:
+                sys.stdout.write(f"\r{c('36','[*]')} {label} {next(frames)} {int(time.time()-start)}s ")
+                sys.stdout.flush()
+            time.sleep(0.15)
+    except KeyboardInterrupt:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        if tty:
+            sys.stdout.write("\r" + " " * 60 + "\r")
+        warn("interrupted (partial results below)")
+        return proc.returncode
+    if tty:
+        sys.stdout.write("\r" + " " * 60 + "\r")
+    good(f"{label} done ({int(time.time()-start)}s)")
+    return proc.returncode
+
+
+def parse_show(out, id_first):
+    """Parse engine --show output into (identifier, plaintext) pairs."""
+    creds = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or ':' not in line:
+            continue
+        low = line.lower()
+        if low.startswith(("mixing ", "info", "no ", "use the")) or "password hash" in low:
+            continue
+        left, _, plain = line.rpartition(':')
+        if id_first:
+            ident = left.split(':')[0]
+        else:
+            ident = left if len(left) <= 28 else left[:25] + "..."
+        creds.append((ident, plain))
+    return creds
+
+
+def report(creds, total):
+    print()
+    if creds:
+        good(f"cracked {len(creds)}/{total}:")
+        width = max((len(i) for i, _ in creds), default=0)
+        for ident, plain in creds:
+            print(f"      {c('33', ident.ljust(width))}  {c('32', plain)}")
+    else:
+        warn(f"cracked 0/{total} (nothing recovered)")
+
+
+# ---------- crack ----------
+
+def cmd_crack(argv):
+    ap = argparse.ArgumentParser(
+        prog="hashcrack", add_help=True,
+        description="Standalone local hash cracker (hashcat / john).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="subcommands:\n  hashcrack update            # install/upgrade hashcat to latest\n"
+               "  hashcrack id <hash|file>    # identify hash type only\n\n"
+               "examples:\n  hashcrack 5f4dcc3b5aa765d61d8327deb882cf99\n"
+               "  hashcrack hashes.txt -w ~/wordlists/rockyou.txt\n"
+               "  hashcrack ntlm.txt -m 1000 -- -O")
+    ap.add_argument("target", help="a hash string OR a path to a file of hashes")
+    ap.add_argument("-m", "--mode", help="force hashcat mode (skip auto-detect)")
+    ap.add_argument("-w", "--wordlist", default=DEFAULT_WORDLIST, help=f"wordlist (default: {DEFAULT_WORDLIST})")
+    ap.add_argument("-r", "--rules", help="rules file (hashcat -r / john --rules)")
+    ap.add_argument("-a", "--attack", default="0", help="hashcat attack mode (default 0 = straight)")
+    ap.add_argument("-j", "--john", nargs="?", const="auto", metavar="FORMAT",
+                    help="force John the Ripper (optional --format, else auto)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="show raw hashcat/john output")
+    ap.add_argument("--no-force", action="store_true", help="don't pass --force to hashcat")
+    ap.add_argument("--no-username", action="store_true", help="don't auto-add --username for id:hash lines")
+    ap.add_argument("--show", action="store_true", help="only show already-cracked hashes")
+
+    extra = []
+    if "--" in argv:
+        i = argv.index("--")
+        extra = argv[i + 1:]
+        argv = argv[:i]
+    args = ap.parse_args(argv)
+
+    # Resolve target -> hashfile + first hash + count
+    tmp = None
+    if os.path.isfile(args.target):
+        hashfile = args.target
+        with open(hashfile, errors="replace") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+        if not lines:
+            err(f"hash file is empty: {hashfile}")
+            return 1
+        first, total = lines[0], len(lines)
+        info(f"target: {hashfile} ({total} hash{'es' if total != 1 else ''})")
+    else:
+        first = args.target.strip()
+        total = 1
+        tmp = tempfile.NamedTemporaryFile("w", prefix="hashcrack_", suffix=".txt", delete=False)
+        tmp.write(first + "\n")
+        tmp.close()
+        hashfile = tmp.name
+        info(f"target: single hash {first[:48]}{'...' if len(first) > 48 else ''}")
+
+    logpath = os.path.join(tempfile.gettempdir(), f"hashcrack-{os.getpid()}.log")
+
+    try:
+        # Engine selection: -m forces hashcat; -j forces john; else auto-route.
+        candidates = None
+        if args.john is not None:
+            candidates = [] if args.john == "auto" else [args.john]
+        elif not args.mode:
+            auto = detect_john_format(first)
+            if auto:
+                good(f"type: John-only format ({'/'.join(auto)})  ->  john")
+                candidates = auto
+
+        # ===== JOHN PATH =====
+        if candidates is not None:
+            john = resolve_john()
+            if not john:
+                err("john not found (looked for PATH and /opt/tools/john/run/john)")
+                return 1
+            fmt = pick_john_format(john, candidates)
+            fmt_arg = [f"--format={fmt}"] if fmt else []
+            show_cmd = [john, "--show"] + fmt_arg + [hashfile]
+
+            if not args.show:
+                if not os.path.isfile(args.wordlist):
+                    warn(f"wordlist not found: {args.wordlist} (override with -w)")
+                run_cmd = [john] + fmt_arg + [f"--wordlist={args.wordlist}"]
+                if args.rules:
+                    run_cmd.append(f"--rules={args.rules}")
+                run_cmd += extra + [hashfile]
+                label = f"cracking with john ({fmt or 'auto'})"
+                if args.verbose:
+                    info("running: " + " ".join(run_cmd))
+                    try:
+                        subprocess.run(run_cmd)
+                    except KeyboardInterrupt:
+                        warn("interrupted")
+                else:
+                    with open(logpath, "ab") as fh:
+                        run_quiet(run_cmd, label, fh)
+
+            out = subprocess.run(show_cmd, capture_output=True, text=True).stdout
+            report(parse_show(out, id_first=True), total)
+            if not args.verbose and not args.show:
+                info(f"raw log: {logpath}")
+            return 0
+
+        # ===== HASHCAT PATH =====
+        hashcat = resolve_hashcat()
+        if not hashcat:
+            err("hashcat not found (looked for bundled 7.1.2 and PATH)")
+            return 1
+
+        mode = args.mode
+        if not mode:
+            m, name = identify_hash(first)
+            if m == -32:
+                warn("detected 32-char hex (MD5 or NTLM)")
+                mode = disambiguate_32()
+            elif m is not None:
+                good(f"type: {name}  ->  hashcat -m {m}")
+                mode = str(m)
+            else:
+                warn("could not auto-detect hash type")
+            if not mode:
+                mode = input("[?] hashcat mode: ").strip()
+                if not mode:
+                    err("no mode provided")
+                    return 1
+
+        username = []
+        if not args.no_username and re.match(r'^[^:$\s]+:\$', first):
+            username = ["--username"]
+
+        show_cmd = [hashcat, "-m", str(mode)] + username + [hashfile, "--show"]
+
+        if not args.show:
+            if not os.path.isfile(args.wordlist):
+                warn(f"wordlist not found: {args.wordlist} (override with -w)")
+            run_cmd = [hashcat, "-m", str(mode)] + username + ["-a", str(args.attack), hashfile, args.wordlist]
+            if not args.no_force:
+                run_cmd.append("--force")
+            if args.rules:
+                run_cmd += ["-r", args.rules]
+            run_cmd += extra
+            label = f"cracking with hashcat (-m {mode})"
+            if args.verbose:
+                info("running: " + " ".join(run_cmd))
+                try:
+                    subprocess.run(run_cmd)
+                except KeyboardInterrupt:
+                    warn("interrupted")
+            else:
+                run_cmd.append("--quiet")
+                with open(logpath, "ab") as fh:
+                    run_quiet(run_cmd, label, fh)
+
+        out = subprocess.run(show_cmd, capture_output=True, text=True).stdout
+        report(parse_show(out, id_first=bool(username)), total)
+        if not args.verbose and not args.show:
+            info(f"raw log: {logpath}")
+        return 0
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+
+
+# ---------- id (identify only) ----------
+
+def cmd_id(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print("usage: hashcrack id <hash|file>")
+        return 2
+    target = argv[0]
+    if os.path.isfile(target):
+        with open(target, errors="replace") as f:
+            hashes = [ln.strip() for ln in f if ln.strip()]
+    else:
+        hashes = [target.strip()]
+
+    found = 0
+    for h in hashes:
+        sample = h if len(h) <= 60 else h[:57] + "..."
+        jf = detect_john_format(h)
+        if jf:
+            good(sample)
+            print(f"    -> John-only: john --format={jf[0]}")
+            found += 1
+            continue
+        m, name = identify_hash(h)
+        if m is None:
+            warn(f"unknown: {sample}")
+        elif m == -32:
+            good(sample)
+            print("    -> MD5 (-m 0) or NTLM (-m 1000) - ambiguous 32-char hex")
+            found += 1
+        else:
+            good(sample)
+            print(f"    -> {name} (hashcat -m {m})")
+            found += 1
+    print()
+    info(f"identified {found}/{len(hashes)} hash(es)")
+    return 0 if found else 1
+
+
+# ---------- update (install/upgrade hashcat) ----------
+
+def detect_prefix(override=None):
+    if override:
+        return override
+    env = os.environ.get("HASHCRACK_PREFIX")
+    if env:
+        return env
+    if os.path.isdir("/opt/my-resources/bin") and os.access("/opt/my-resources/bin", os.W_OK):
+        return "/opt/my-resources"
+    if os.path.isdir(os.path.expanduser("~/.exegol/my-resources/bin")):
+        return os.path.expanduser("~/.exegol/my-resources")
+    return os.path.expanduser("~/.local")
+
+
+def http_get(url):
+    curl = shutil.which("curl")
+    if curl:
+        r = subprocess.run([curl, "-fsSL", "--max-time", "20", "-A", "hashcrack", url],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            return r.stdout
+    try:
+        import urllib.request
+        req = urllib.request.Request(url, headers={"User-Agent": "hashcrack"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.read().decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def latest_hashcat_version():
+    data = http_get("https://api.github.com/repos/hashcat/hashcat/releases/latest")
+    m = re.search(r'"tag_name"\s*:\s*"v?([0-9]+\.[0-9]+\.[0-9]+)"', data or "")
+    if m:
+        return m.group(1)
+    data = http_get("https://hashcat.net/files/")
+    vers = re.findall(r'hashcat-([0-9]+\.[0-9]+\.[0-9]+)\.7z', data or "")
+    if vers:
+        return sorted(vers, key=lambda s: list(map(int, s.split('.'))))[-1]
+    return None
+
+
+def download(url, dest):
+    curl = shutil.which("curl")
+    if curl:
+        return subprocess.run([curl, "-fSL", "-#", "--max-time", "600", "-o", dest, url]).returncode == 0
+    try:
+        import urllib.request
+        req = urllib.request.Request(url, headers={"User-Agent": "hashcrack"})
+        with urllib.request.urlopen(req, timeout=600) as r, open(dest, "wb") as f:
+            shutil.copyfileobj(r, f)
+        return True
+    except Exception as e:
+        err(str(e))
+        return False
+
+
+def link_hashcat(bind, optd, version):
+    # Relative symlink + a wrapper that probes known mount points, so the same
+    # files work whether installed on the host or seen inside Exegol.
+    cur = os.path.join(optd, "hashcat-current")
+    if os.path.islink(cur) or os.path.exists(cur):
+        try:
+            os.remove(cur)
+        except OSError:
+            shutil.rmtree(cur, ignore_errors=True)
+    os.symlink(f"hashcat-{version}", cur)
+    wrapper = os.path.join(bind, "hashcat")
+    with open(wrapper, "w") as f:
+        f.write(
+            "#!/bin/sh\n"
+            f'for d in "{optd}" /opt/my-resources/opt "$HOME/.exegol/my-resources/opt" "$HOME/.local/opt"; do\n'
+            '    if [ -x "$d/hashcat-current/hashcat.bin" ]; then\n'
+            '        exec "$d/hashcat-current/hashcat.bin" "$@"\n'
+            '    fi\n'
+            "done\n"
+            'echo "hashcat: hashcat-current not found (run hashcrack update)" >&2\n'
+            "exit 127\n")
+    os.chmod(wrapper, 0o755)
+
+
+def cmd_update(argv):
+    ap = argparse.ArgumentParser(prog="hashcrack update",
+                                 description="Install/upgrade hashcat to the latest release.")
+    ap.add_argument("-f", "--force", action="store_true", help="reinstall even if already latest")
+    ap.add_argument("--prefix", help="install prefix (default: auto-detect)")
+    a = ap.parse_args(argv)
+
+    sevenz = shutil.which("7z") or shutil.which("7za")
+    if not sevenz:
+        err("7z/7za required (install p7zip: apt install p7zip-full / pacman -S p7zip)")
+        return 1
+
+    prefix = detect_prefix(a.prefix)
+    bind = os.path.join(prefix, "bin")
+    optd = os.path.join(prefix, "opt")
+    os.makedirs(bind, exist_ok=True)
+    os.makedirs(optd, exist_ok=True)
+
+    info("checking latest hashcat release...")
+    latest = latest_hashcat_version()
+    if not latest:
+        err("could not determine latest hashcat version (network?)")
+        return 1
+    good(f"latest: {latest}")
+
+    curbin = os.path.join(optd, "hashcat-current", "hashcat.bin")
+    current = ""
+    if os.access(curbin, os.X_OK):
+        try:
+            current = subprocess.run([curbin, "--version"], capture_output=True,
+                                     text=True, timeout=15).stdout.strip().lstrip("v")
+        except Exception:
+            pass
+    if current:
+        info(f"installed: {current}")
+
+    if current == latest and not a.force:
+        link_hashcat(bind, optd, latest)
+        good(f"already on latest ({latest}) - symlinks refreshed")
+        info(f"hashcat -> {bind}/hashcat -> hashcat-{latest}")
+        return 0
+
+    url = f"https://hashcat.net/files/hashcat-{latest}.7z"
+    tmp = tempfile.mkdtemp()
+    try:
+        arc = os.path.join(tmp, "hc.7z")
+        info(f"downloading {url}")
+        if not download(url, arc):
+            err(f"download failed: {url}")
+            return 1
+        info("extracting...")
+        r = subprocess.run([sevenz, "x", "-y", f"-o{tmp}", arc], capture_output=True, text=True)
+        if r.returncode != 0:
+            err("extraction failed")
+            return 1
+        srcdir = os.path.join(tmp, f"hashcat-{latest}")
+        if not os.path.isfile(os.path.join(srcdir, "hashcat.bin")):
+            err(f"unexpected archive layout (no hashcat-{latest}/hashcat.bin)")
+            return 1
+        dest = os.path.join(optd, f"hashcat-{latest}")
+        info(f"installing to {dest}")
+        if os.path.exists(dest):
+            shutil.rmtree(dest)
+        shutil.move(srcdir, dest)
+        try:
+            os.chmod(os.path.join(dest, "hashcat.bin"), 0o755)
+        except OSError:
+            pass
+        link_hashcat(bind, optd, latest)
+        good(f"hashcat {latest} installed")
+        info(f"hashcat -> {bind}/hashcat -> hashcat-current -> hashcat-{latest}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return 0
+
+
+# ---------- dispatch ----------
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] == "update":
+        return cmd_update(argv[1:])
+    if argv and argv[0] in ("id", "identify"):
+        return cmd_id(argv[1:])
+    if not argv or argv[0] in ("-h", "--help"):
+        return cmd_crack(argv)  # argparse prints full help (incl. subcommands)
+    return cmd_crack(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
